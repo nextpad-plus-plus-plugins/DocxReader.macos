@@ -1,10 +1,17 @@
 #include "package.h"
 
-#include <windows.h>
-#include <winternl.h>
-#include <winioctl.h>
-#include <shlwapi.h>
-#include <xmllite.h>
+// macOS port: POSIX file access and libxml2's pull reader replace the Win32
+// handles and XmlLite. Everything else is upstream unchanged.
+#include <libxml/parser.h>
+#include <libxml/xmlreader.h>
+#include <cerrno>
+#include <cstdlib>
+#include <fcntl.h>
+#include <mutex>
+#include <stdio.h>
+#include <sys/mount.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <algorithm>
 #include <array>
 #include <climits>
@@ -21,16 +28,26 @@ constexpr size_t maxNodes = 260000;
 
 std::string decode(std::string_view segment);
 
-struct CloseFile {
-    void operator()(void* handle) const { if (handle != INVALID_HANDLE_VALUE) CloseHandle(handle); }
+// An open file descriptor, closed when the last owner goes away.
+class FileHandle {
+public:
+    FileHandle() = default;
+    explicit FileHandle(int fd) : fd_(fd) {}
+    FileHandle(FileHandle&& other) noexcept : fd_(std::exchange(other.fd_, -1)) {}
+    FileHandle& operator=(FileHandle&& other) noexcept {
+        if (this != &other) { reset(); fd_ = std::exchange(other.fd_, -1); }
+        return *this;
+    }
+    FileHandle(const FileHandle&) = delete;
+    FileHandle& operator=(const FileHandle&) = delete;
+    ~FileHandle() { reset(); }
+    int get() const { return fd_; }
+    explicit operator bool() const { return fd_ >= 0; }
+    void reset() { if (fd_ >= 0) close(fd_); fd_ = -1; }
+    int release() { return std::exchange(fd_, -1); }
+private:
+    int fd_ = -1;
 };
-using FileHandle = std::unique_ptr<void, CloseFile>;
-
-template<class T> struct Release {
-    void operator()(T* pointer) const { if (pointer) pointer->Release(); }
-};
-
-std::wstring extended(const std::filesystem::path& path) { return L"\\\\?\\" + path.native(); }
 
 std::string lowerAscii(std::string_view value) {
     std::string result(value);
@@ -66,64 +83,50 @@ unsigned little(const std::vector<unsigned char>& bytes, size_t at, unsigned cou
     return result;
 }
 
-FileHandle openRelative(HANDLE directory, std::wstring_view name, ACCESS_MASK access,
-                        ULONG share, ULONG disposition, ULONG options) {
-    const auto length = static_cast<USHORT>(name.size() * sizeof(wchar_t));
-    UNICODE_STRING leaf{length, length, const_cast<wchar_t*>(name.data())};
-    OBJECT_ATTRIBUTES attributes{};
-    InitializeObjectAttributes(&attributes, &leaf, OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE, directory, nullptr);
-    IO_STATUS_BLOCK io{};
-    HANDLE result = nullptr;
-    if (NtCreateFile(&result, access | SYNCHRONIZE, &attributes, &io, nullptr, FILE_ATTRIBUTE_NORMAL,
-                     share, disposition, options | FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_REPARSE_POINT,
-                     nullptr, 0) < 0) return {};
-    return FileHandle(result);
-}
-
-void regularHandle(HANDLE handle, bool directory) {
-    BY_HANDLE_FILE_INFORMATION info{};
-    if (!GetFileInformationByHandle(handle, &info) ||
-        (info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_OFFLINE)) ||
-        static_cast<bool>(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != directory)
-        invalid("Invalid local file or directory.");
-}
-
+// The folder is resolved once (macOS system folders such as /tmp and /var are
+// symbolic links), then walked again from "/" without following links, so a
+// folder swapped for a link while the file is opened is refused. Like the
+// Windows build, the volume must be local.
 FileHandle parentDirectory(const std::filesystem::path& path) {
-    FileHandle directory(CreateFileW(extended(path.root_path()).c_str(), FILE_TRAVERSE | FILE_READ_ATTRIBUTES,
-        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
-        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
-    if (directory.get() == INVALID_HANDLE_VALUE) invalid("Cannot open the source volume.");
-    IO_STATUS_BLOCK io{};
-    FILE_FS_DEVICE_INFORMATION device{};
-    if (NtQueryVolumeInformationFile(directory.get(), &io, &device, sizeof(device), FileFsDeviceInformation) < 0 ||
-        device.DeviceType == FILE_DEVICE_NETWORK_FILE_SYSTEM || (device.Characteristics & 0x10 /* FILE_REMOTE_DEVICE */))
-        invalid("Remote volumes are unsupported.");
-    regularHandle(directory.get(), true);
-    for (const auto& component : path.parent_path().relative_path()) {
-        directory = openRelative(directory.get(), component.native(), FILE_TRAVERSE | FILE_READ_ATTRIBUTES,
-                                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_OPEN, FILE_DIRECTORY_FILE);
-        if (!directory) invalid("Cannot access a local parent directory.");
-        regularHandle(directory.get(), true);
+    char resolved[PATH_MAX];
+    if (!realpath(path.parent_path().c_str(), resolved)) invalid("Cannot access a local parent directory.");
+    FileHandle directory(open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+    if (!directory) invalid("Cannot open the source volume.");
+    for (const auto& component : std::filesystem::path(resolved).relative_path()) {
+        FileHandle next(openat(directory.get(), component.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+        if (!next) invalid("Cannot access a local parent directory.");
+        directory = std::move(next);
     }
+    struct statfs volume {};
+    if (fstatfs(directory.get(), &volume) != 0 || !(volume.f_flags & MNT_LOCAL))
+        invalid("Remote volumes are unsupported.");
     return directory;
 }
 
 FileHandle openSource(const std::filesystem::path& path) {
     const auto parent = parentDirectory(path);
-    auto file = openRelative(parent.get(), path.filename().native(), GENERIC_READ, FILE_SHARE_READ,
-                             FILE_OPEN, FILE_NON_DIRECTORY_FILE | FILE_SEQUENTIAL_ONLY);
+    const auto name = path.filename();
+    struct stat info {};
+    // A link as the file itself is refused, as a reparse point is on Windows.
+    if (fstatat(parent.get(), name.c_str(), &info, AT_SYMLINK_NOFOLLOW) != 0)
+        invalid("Cannot open the DOCX file for reading.");
+    if (S_ISLNK(info.st_mode)) invalid("The DOCX must be a regular local file, not a link.");
+    // An iCloud file that isn't downloaded would be fetched by opening it.
+    if (info.st_flags & SF_DATALESS)
+        invalid("The DOCX is in iCloud and isn't downloaded. Download it in Finder first.");
+    FileHandle file(openat(parent.get(), name.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC));
     if (!file) invalid("Cannot open the DOCX file for reading.");
-    regularHandle(file.get(), false);
+    if (fstat(file.get(), &info) != 0 || !S_ISREG(info.st_mode)) invalid("Invalid local file or directory.");
     return file;
 }
 
-size_t archiveSize(HANDLE file) {
-    LARGE_INTEGER length{};
-    if (GetFileType(file) != FILE_TYPE_DISK || !GetFileSizeEx(file, &length))
+size_t archiveSize(int file) {
+    struct stat info {};
+    if (fstat(file, &info) != 0 || !S_ISREG(info.st_mode))
         invalid("The source must be a regular local file.");
-    if (length.QuadPart < 22 || length.QuadPart > static_cast<LONGLONG>(maxArchive))
+    if (info.st_size < 22 || info.st_size > static_cast<off_t>(maxArchive))
         invalid("The DOCX is empty, truncated, or exceeds the 64 MiB archive limit.");
-    return static_cast<size_t>(length.QuadPart);
+    return static_cast<size_t>(info.st_size);
 }
 
 std::vector<unsigned char> readArchive(const std::filesystem::path& input, std::stop_token stop) {
@@ -132,11 +135,11 @@ std::vector<unsigned char> readArchive(const std::filesystem::path& input, std::
     std::vector<unsigned char> result(archiveSize(file.get()));
     for (size_t offset = 0; offset < result.size();) {
         if (stop.stop_requested()) invalid("Document loading was cancelled.");
-        DWORD done = 0;
-        const DWORD chunk = static_cast<DWORD>(std::min(MiB, result.size() - offset));
-        if (!ReadFile(file.get(), result.data() + offset, chunk, &done, nullptr) || done != chunk)
-            invalid("Could not read the entire DOCX file.");
-        offset += done;
+        const size_t chunk = std::min(MiB, result.size() - offset);
+        const auto done = pread(file.get(), result.data() + offset, chunk, static_cast<off_t>(offset));
+        if (done < 0 && errno == EINTR) continue;
+        if (done != static_cast<ssize_t>(chunk)) invalid("Could not read the entire DOCX file.");
+        offset += chunk;
     }
     return result;
 }
@@ -216,103 +219,140 @@ size_t localEntryEnd(const std::vector<unsigned char>& bytes, size_t central,
     return end;
 }
 
-Ns nsOf(std::wstring_view uri) {
+Ns nsOf(std::string_view uri) {
     using enum Ns;
     if (uri.empty()) return Unqualified;
-    if (uri == L"http://schemas.openxmlformats.org/wordprocessingml/2006/main" ||
-        uri == L"http://purl.oclc.org/ooxml/wordprocessingml/main") return Word;
-    if (uri == L"http://schemas.openxmlformats.org/officeDocument/2006/relationships" ||
-        uri == L"http://purl.oclc.org/ooxml/officeDocument/relationships") return Rel;
-    if (uri == L"http://schemas.openxmlformats.org/package/2006/relationships") return Package;
-    if (uri == L"http://schemas.openxmlformats.org/package/2006/content-types") return Types;
-    if (uri == L"http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" ||
-        uri == L"http://purl.oclc.org/ooxml/drawingml/wordprocessingDrawing") return Drawing;
-    if (uri == L"http://schemas.openxmlformats.org/drawingml/2006/main" ||
-        uri == L"http://purl.oclc.org/ooxml/drawingml/main") return DrawingMain;
-    if (uri == L"http://schemas.openxmlformats.org/drawingml/2006/picture" ||
-        uri == L"http://purl.oclc.org/ooxml/drawingml/picture") return Picture;
-    if (uri == L"http://www.w3.org/2000/xmlns/") return NamespaceDeclaration;
-    if (uri == L"http://schemas.openxmlformats.org/officeDocument/2006/math" ||
-        uri == L"http://purl.oclc.org/ooxml/officeDocument/math") return Math;
-    if (uri == L"http://schemas.openxmlformats.org/drawingml/2006/chart" ||
-        uri == L"http://purl.oclc.org/ooxml/drawingml/chart") return Chart;
-    if (uri == L"http://schemas.microsoft.com/office/word/2010/wordprocessingShape") return WordShape;
-    if (uri == L"http://schemas.microsoft.com/office/word/2010/wordprocessingGroup") return WordGroup;
-    if (uri == L"urn:schemas-microsoft-com:vml") return Vml;
-    if (uri == L"http://schemas.openxmlformats.org/markup-compatibility/2006") return Markup;
-    if (uri == L"http://schemas.openxmlformats.org/package/2006/metadata/core-properties") return Core;
-    if (uri == L"http://purl.org/dc/elements/1.1/") return Dublin;
-    if (uri == L"http://purl.org/dc/terms/") return DublinTerms;
+    if (uri == "http://schemas.openxmlformats.org/wordprocessingml/2006/main" ||
+        uri == "http://purl.oclc.org/ooxml/wordprocessingml/main") return Word;
+    if (uri == "http://schemas.openxmlformats.org/officeDocument/2006/relationships" ||
+        uri == "http://purl.oclc.org/ooxml/officeDocument/relationships") return Rel;
+    if (uri == "http://schemas.openxmlformats.org/package/2006/relationships") return Package;
+    if (uri == "http://schemas.openxmlformats.org/package/2006/content-types") return Types;
+    if (uri == "http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" ||
+        uri == "http://purl.oclc.org/ooxml/drawingml/wordprocessingDrawing") return Drawing;
+    if (uri == "http://schemas.openxmlformats.org/drawingml/2006/main" ||
+        uri == "http://purl.oclc.org/ooxml/drawingml/main") return DrawingMain;
+    if (uri == "http://schemas.openxmlformats.org/drawingml/2006/picture" ||
+        uri == "http://purl.oclc.org/ooxml/drawingml/picture") return Picture;
+    if (uri == "http://www.w3.org/2000/xmlns/") return NamespaceDeclaration;
+    if (uri == "http://schemas.openxmlformats.org/officeDocument/2006/math" ||
+        uri == "http://purl.oclc.org/ooxml/officeDocument/math") return Math;
+    if (uri == "http://schemas.openxmlformats.org/drawingml/2006/chart" ||
+        uri == "http://purl.oclc.org/ooxml/drawingml/chart") return Chart;
+    if (uri == "http://schemas.microsoft.com/office/word/2010/wordprocessingShape") return WordShape;
+    if (uri == "http://schemas.microsoft.com/office/word/2010/wordprocessingGroup") return WordGroup;
+    if (uri == "urn:schemas-microsoft-com:vml") return Vml;
+    if (uri == "http://schemas.openxmlformats.org/markup-compatibility/2006") return Markup;
+    if (uri == "http://schemas.openxmlformats.org/package/2006/metadata/core-properties") return Core;
+    if (uri == "http://purl.org/dc/elements/1.1/") return Dublin;
+    if (uri == "http://purl.org/dc/terms/") return DublinTerms;
     return Other;
 }
 
-void checkXml(HRESULT hr) {
-    if (FAILED(hr)) invalid("Invalid or unsupported XML in the DOCX. DTDs and entity declarations are prohibited.");
+[[noreturn]] void xmlFail() {
+    invalid("Invalid or unsupported XML in the DOCX. DTDs and entity declarations are prohibited.");
 }
 
-std::wstring_view localName(IXmlReader& reader) {
-    const wchar_t* value = nullptr;
-    UINT size = 0;
-    checkXml(reader.GetLocalName(&value, &size));
-    if (size > 1024) invalid("An XML name exceeds the size limit.");
-    return {value, size};
-}
+void quiet(void*, const char*, xmlParserSeverities, xmlTextReaderLocatorPtr) {}
 
-Ns xmlNamespace(IXmlReader& reader) {
-    const wchar_t* value = nullptr;
-    UINT size = 0;
-    checkXml(reader.GetNamespaceUri(&value, &size));
-    return nsOf({value, size});
-}
+// libxml2's pull reader in the role of XmlLite: no DTD (a DOCTYPE fails the
+// read, as DtdProcessing_Prohibit does), no entity substitution, no network,
+// at most 64 levels of elements, and no messages printed to stderr.
+class XmlReader {
+public:
+    explicit XmlReader(const std::vector<unsigned char>& bytes) {
+        static std::once_flag init;
+        std::call_once(init, [] { xmlInitParser(); });
+        if (bytes.size() > INT_MAX) xmlFail();
+        reader_ = xmlReaderForMemory(reinterpret_cast<const char*>(bytes.data()), static_cast<int>(bytes.size()),
+                                     nullptr, nullptr, XML_PARSE_NONET | XML_PARSE_NOERROR | XML_PARSE_NOWARNING);
+        if (!reader_) invalid("Could not allocate an XML reader.");
+        xmlTextReaderSetErrorHandler(reader_, quiet, nullptr);
+    }
+    ~XmlReader() { xmlFreeTextReader(reader_); }
+    XmlReader(const XmlReader&) = delete;
+    XmlReader& operator=(const XmlReader&) = delete;
 
-std::string xmlValue(IXmlReader& reader) {
-    const wchar_t* value = nullptr;
-    UINT size = 0;
-    checkXml(reader.GetValue(&value, &size));
-    if (size > maxOutput) invalid("An XML value exceeds the size limit.");
-    if (!size) return {};
-    const int bytes = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, value, size, nullptr, 0, nullptr, nullptr);
-    if (bytes <= 0 || static_cast<size_t>(bytes) > maxOutput) invalid("An XML value exceeds the size limit.");
-    std::string text(bytes, '\0');
-    if (!WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, value, size, text.data(), bytes, nullptr, nullptr))
-        invalid("Invalid Unicode text.");
-    return text;
-}
+    enum Type { End, Element, EndElement, Text, Whitespace, Other };
+
+    Type read() {
+        const int status = xmlTextReaderRead(reader_);
+        if (status == 0) return End;
+        if (status < 0) xmlFail();
+        switch (xmlTextReaderNodeType(reader_)) {
+            case XML_READER_TYPE_ELEMENT:
+                if (xmlTextReaderDepth(reader_) >= 64) xmlFail();
+                return Element;
+            case XML_READER_TYPE_END_ELEMENT: return EndElement;
+            case XML_READER_TYPE_TEXT:
+            case XML_READER_TYPE_CDATA: {
+                // XmlLite reports whitespace-only text as Whitespace.
+                const auto text = value();
+                return text.find_first_not_of(" \t\r\n") == std::string_view::npos ? Whitespace : Text;
+            }
+            case XML_READER_TYPE_WHITESPACE:
+            case XML_READER_TYPE_SIGNIFICANT_WHITESPACE: return Whitespace;
+            case XML_READER_TYPE_DOCUMENT_TYPE:
+            case XML_READER_TYPE_ENTITY_REFERENCE:
+            case XML_READER_TYPE_ENTITY:
+            case XML_READER_TYPE_NOTATION: xmlFail();
+            default: return Other;
+        }
+    }
+    std::string_view localName() const {
+        const std::string_view name = text(xmlTextReaderConstLocalName(reader_));
+        if (name.size() > 1024) invalid("An XML name exceeds the size limit.");
+        return name;
+    }
+    Ns xmlNamespace() const { return nsOf(text(xmlTextReaderConstNamespaceUri(reader_))); }
+    std::string_view value() const {
+        const std::string_view result = text(xmlTextReaderConstValue(reader_));
+        if (result.size() > maxOutput) invalid("An XML value exceeds the size limit.");
+        return result;
+    }
+    bool isEmptyElement() const { return xmlTextReaderIsEmptyElement(reader_) == 1; }
+    unsigned attributeCount() const {
+        const int count = xmlTextReaderAttributeCount(reader_);
+        if (count < 0) xmlFail();
+        return static_cast<unsigned>(count);
+    }
+    void moveToFirstAttribute() { if (xmlTextReaderMoveToFirstAttribute(reader_) != 1) xmlFail(); }
+    void moveToNextAttribute() { if (xmlTextReaderMoveToNextAttribute(reader_) != 1) xmlFail(); }
+    void moveToElement() { if (xmlTextReaderMoveToElement(reader_) < 0) xmlFail(); }
+
+private:
+    static std::string_view text(const xmlChar* value) {
+        return value ? std::string_view(reinterpret_cast<const char*>(value)) : std::string_view();
+    }
+    xmlTextReaderPtr reader_ = nullptr;
+};
 
 Node parseXml(const std::vector<unsigned char>& bytes, size_t& nodes, const Package& package) {
-    std::unique_ptr<IStream, Release<IStream>> stream(SHCreateMemStream(bytes.data(), static_cast<UINT>(bytes.size())));
-    if (!stream) invalid("Could not allocate an XML stream.");
-    IXmlReader* raw = nullptr;
-    checkXml(CreateXmlReader(__uuidof(IXmlReader), reinterpret_cast<void**>(&raw), nullptr));
-    std::unique_ptr<IXmlReader, Release<IXmlReader>> reader(raw);
-    checkXml(reader->SetProperty(XmlReaderProperty_DtdProcessing, DtdProcessing_Prohibit));
-    checkXml(reader->SetProperty(XmlReaderProperty_MaxElementDepth, 64));
-    checkXml(reader->SetInput(stream.get()));
+    XmlReader reader(bytes);
 
     Node root;
     std::vector<Node*> stack{&root};
-    XmlNodeType type{};
-    HRESULT status;
-    while ((status = reader->Read(&type)) == S_OK) {
+    XmlReader::Type type;
+    while ((type = reader.read()) != XmlReader::End) {
         package.spend();
-        if (type == XmlNodeType_Element) {
+        if (type == XmlReader::Element) {
             if (++nodes > maxNodes) invalid("The DOCX has too many XML nodes.");
             Node& node = stack.back()->children.emplace_back();
             node.package = &package;
-            node.ns = xmlNamespace(*reader);
-            node.name = narrow(localName(*reader));
-            const bool empty = reader->IsEmptyElement() != FALSE;
-            UINT attributes = 0;
-            checkXml(reader->GetAttributeCount(&attributes));
+            node.ns = reader.xmlNamespace();
+            node.name = std::string(reader.localName());
+            const bool empty = reader.isEmptyElement();
+            const unsigned attributes = reader.attributeCount();
             if (attributes > 64 || nodes + attributes > maxNodes) invalid("The DOCX has too many XML attributes.");
             nodes += attributes;
             if (attributes) {
-                checkXml(reader->MoveToFirstAttribute());
-                for (UINT i = 0; i < attributes; ++i) {
-                    node.attributes.push_back({xmlNamespace(*reader), narrow(localName(*reader)), xmlValue(*reader)});
-                    if (i + 1 < attributes) checkXml(reader->MoveToNextAttribute());
+                reader.moveToFirstAttribute();
+                for (unsigned i = 0; i < attributes; ++i) {
+                    node.attributes.push_back({reader.xmlNamespace(), std::string(reader.localName()),
+                                               std::string(reader.value())});
+                    if (i + 1 < attributes) reader.moveToNextAttribute();
                 }
-                checkXml(reader->MoveToElement());
+                reader.moveToElement();
             }
             if (node.is(Ns::Markup, "Choice")) {
                 // Resolve each prefix at the point of use, including local rebinding.
@@ -322,7 +362,7 @@ Node parseXml(const std::vector<unsigned char>& bytes, size_t& nodes, const Pack
                             package.spend();
                             if (a.ns != Ns::NamespaceDeclaration || a.name != prefix) continue;
                             if (a.value.size() > 128) return false;
-                            const auto ns = nsOf(widen(a.value));
+                            const auto ns = nsOf(a.value);
                             return ns == Ns::Word || ns == Ns::Math || ns == Ns::Chart || ns == Ns::Drawing ||
                                    ns == Ns::DrawingMain || ns == Ns::Picture || ns == Ns::Vml ||
                                    ns == Ns::WordShape || ns == Ns::WordGroup;
@@ -346,23 +386,21 @@ Node parseXml(const std::vector<unsigned char>& bytes, size_t& nodes, const Pack
                 }
             }
             if (!empty) stack.push_back(&node);
-        } else if (type == XmlNodeType_EndElement) {
+        } else if (type == XmlReader::EndElement) {
             if (stack.size() <= 1) invalid("Invalid XML element nesting.");
             stack.pop_back();
-        } else if ((type == XmlNodeType_Text || type == XmlNodeType_CDATA || type == XmlNodeType_Whitespace) &&
-                   stack.size() > 1) {
+        } else if ((type == XmlReader::Text || type == XmlReader::Whitespace) && stack.size() > 1) {
             auto& node = *stack.back();
-            if (type != XmlNodeType_Whitespace || node.word("t") || node.word("instrText") ||
+            if (type != XmlReader::Whitespace || node.word("t") || node.word("instrText") ||
                 node.is(Ns::Math, "t") || node.is(Ns::DrawingMain, "t") ||
                 node.ns == Ns::Core || node.ns == Ns::Dublin || node.ns == Ns::DublinTerms) {
-                auto value = xmlValue(*reader);
+                std::string value(reader.value());
                 if (value.size() > maxOutput - node.text.size()) invalid("An XML value exceeds the size limit.");
                 if (node.text.empty()) node.text = std::move(value);
                 else node.text += value;
             }
         }
     }
-    checkXml(status);
     if (root.children.size() != 1 || stack.size() != 1) invalid("An XML part has no valid root element.");
     return std::move(root.children.front());
 }
@@ -397,87 +435,119 @@ std::string decode(std::string_view segment) {
 
 }
 
+// UTF-8 <-> wchar_t (UTF-32 on macOS), rejecting malformed input as the
+// Windows conversions with MB_ERR_INVALID_CHARS / WC_ERR_INVALID_CHARS do.
 std::wstring widen(std::string_view value) {
-    if (value.empty()) return {};
-    if (value.size() > INT_MAX) invalid("UTF-8 string exceeds the supported size.");
-    const auto count = static_cast<int>(value.size());
-    int size = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, value.data(), count, nullptr, 0);
-    if (!size) invalid("Invalid UTF-8 text.");
-    std::wstring result(size, L'\0');
-    if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, value.data(), count, result.data(), size))
-        invalid("Invalid UTF-8 text.");
+    std::wstring result;
+    result.reserve(value.size());
+    for (size_t i = 0; i < value.size();) {
+        const auto lead = static_cast<unsigned char>(value[i]);
+        const size_t length = lead < 0x80 ? 1 : (lead >> 5) == 6 ? 2 : (lead >> 4) == 14 ? 3 : (lead >> 3) == 30 ? 4 : 0;
+        if (!length || i + length > value.size()) invalid("Invalid UTF-8 text.");
+        char32_t code = length == 1 ? lead : length == 2 ? lead & 0x1f : length == 3 ? lead & 0x0f : lead & 0x07;
+        for (size_t k = 1; k < length; ++k) {
+            const auto next = static_cast<unsigned char>(value[i + k]);
+            if ((next & 0xc0) != 0x80) invalid("Invalid UTF-8 text.");
+            code = (code << 6) | (next & 0x3f);
+        }
+        static constexpr char32_t minimum[] = {0, 0, 0x80, 0x800, 0x10000};
+        if (code < minimum[length] || code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff))
+            invalid("Invalid UTF-8 text.");
+        result.push_back(static_cast<wchar_t>(code));
+        i += length;
+    }
     return result;
 }
 
 std::string narrow(std::wstring_view value) {
-    if (value.empty()) return {};
-    if (value.size() > INT_MAX) invalid("Unicode string exceeds the supported size.");
-    const auto count = static_cast<int>(value.size());
-    int size = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, value.data(), count, nullptr, 0, nullptr, nullptr);
-    if (!size) invalid("Invalid Unicode text.");
-    std::string result(size, '\0');
-    if (!WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, value.data(), count, result.data(), size, nullptr, nullptr))
-        invalid("Invalid Unicode text.");
+    std::string result;
+    result.reserve(value.size());
+    for (const wchar_t wide : value) {
+        const auto code = static_cast<char32_t>(wide);
+        if (code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff)) invalid("Invalid Unicode text.");
+        if (code < 0x80) {
+            result += static_cast<char>(code);
+        } else if (code < 0x800) {
+            result += static_cast<char>(0xc0 | (code >> 6));
+            result += static_cast<char>(0x80 | (code & 0x3f));
+        } else if (code < 0x10000) {
+            result += static_cast<char>(0xe0 | (code >> 12));
+            result += static_cast<char>(0x80 | ((code >> 6) & 0x3f));
+            result += static_cast<char>(0x80 | (code & 0x3f));
+        } else {
+            result += static_cast<char>(0xf0 | (code >> 18));
+            result += static_cast<char>(0x80 | ((code >> 12) & 0x3f));
+            result += static_cast<char>(0x80 | ((code >> 6) & 0x3f));
+            result += static_cast<char>(0x80 | (code & 0x3f));
+        }
+    }
     return result;
 }
 
 std::filesystem::path localPath(const std::filesystem::path& input) {
+    if (input.empty()) invalid("Choose a regular file on a local drive.");
     auto path = std::filesystem::absolute(input).lexically_normal();
-    path.make_preferred();
-    auto name = path.native();
-    if (name.size() < 4 || name.size() > 32000 || name[1] != L':' || name[2] != L'\\' ||
-        !((name[0] >= L'A' && name[0] <= L'Z') || (name[0] >= L'a' && name[0] <= L'z')) ||
-        name.find_first_of(L":*?\"<>|/", 2) != std::wstring::npos ||
-        std::any_of(name.begin(), name.end(), [](wchar_t c) { return c < 32; }))
+    const auto& name = path.native();
+    if (name.size() < 2 || name.size() >= PATH_MAX || !path.has_filename() ||
+        std::any_of(name.begin(), name.end(), [](unsigned char c) { return c < 32 || c == 127; }))
         invalid("Choose a regular file on a local drive.");
-    const auto drive = GetDriveTypeW(name.substr(0, 3).c_str());
-    if (drive != DRIVE_FIXED && drive != DRIVE_REMOVABLE && drive != DRIVE_RAMDISK && drive != DRIVE_CDROM)
-        invalid("Remote and device paths are not supported.");
-    for (const auto& component : path.relative_path()) {
-        const auto& part = component.native();
-        if (part.empty() || part.back() == L'.' || part.back() == L' ') invalid("Invalid file name.");
-    }
     return path;
 }
 
 std::shared_ptr<void> guardSource(const std::filesystem::path& input) {
-    return std::shared_ptr<void>(openSource(localPath(input)));
+    // macOS has no share modes: the descriptor keeps the opened file (inode)
+    // available, but cannot stop other programs from writing to it.
+    auto file = openSource(localPath(input));
+    return std::shared_ptr<void>(new int(file.release()), [](void* p) {
+        const auto fd = static_cast<int*>(p);
+        if (*fd >= 0) close(*fd);
+        delete fd;
+    });
 }
 
-void checkArchiveSize(const std::shared_ptr<void>& source) { archiveSize(source.get()); }
+void checkArchiveSize(const std::shared_ptr<void>& source) { archiveSize(*static_cast<int*>(source.get())); }
 
-void exportNew(const std::filesystem::path& input, const std::string& contents, bool markdown) {
+void exportFile(const std::filesystem::path& input, const std::string& contents, bool markdown, bool replace) {
     const auto path = localPath(input);
-    if (lowerAscii(narrow(path.extension().native())) != (markdown ? ".md" : ".txt"))
+    if (lowerAscii(path.extension().native()) != (markdown ? ".md" : ".txt"))
         invalid("Choose a file name with the correct export extension (.txt or .md).");
     if (contents.size() > maxOutput) invalid("Export exceeds the output limit.");
-    auto parent = parentDirectory(path);
-    GUID guid{};
-    wchar_t unique[40]{};
-    if (FAILED(CoCreateGuid(&guid)) || !StringFromGUID2(guid, unique, 40)) invalid("Cannot name the export.");
-    const auto temp = std::wstring(L".DocxReader-") + unique + L".tmp";
-    const auto leaf = path.filename().native();
-    const auto bytes = static_cast<ULONG>(leaf.size() * sizeof(wchar_t));
-    const auto size = static_cast<ULONG>(offsetof(FILE_RENAME_INFORMATION, FileName) + bytes);
-    std::vector<unsigned char> storage(std::max<size_t>(size, sizeof(FILE_RENAME_INFORMATION)));
-    auto* rename = reinterpret_cast<FILE_RENAME_INFORMATION*>(storage.data());
-    rename->RootDirectory = parent.get();
-    rename->FileNameLength = bytes;
-    std::copy(leaf.begin(), leaf.end(), rename->FileName);
-    auto file = openRelative(parent.get(), temp, GENERIC_WRITE | DELETE, 0, FILE_CREATE,
-                             FILE_NON_DIRECTORY_FILE | FILE_DELETE_ON_CLOSE);
+    const auto parent = parentDirectory(path);
+    const auto leaf = path.filename();
+    struct stat existing {};
+    if (fstatat(parent.get(), leaf.c_str(), &existing, AT_SYMLINK_NOFOLLOW) == 0 && !S_ISREG(existing.st_mode))
+        invalid("The export destination is not a regular file. Choose a new file name.");
+    char unique[32];
+    snprintf(unique, sizeof(unique), "%08x%08x", arc4random(), arc4random());
+    const auto temp = std::string(".DocxReader-") + unique + ".tmp";
+    FileHandle file(openat(parent.get(), temp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644));
     if (!file) invalid("Cannot create the export file.");
-    DWORD written = 0;
-    IO_STATUS_BLOCK io{};
-    if (!WriteFile(file.get(), contents.data(), static_cast<DWORD>(contents.size()), &written, nullptr) ||
-        written != contents.size() || !FlushFileBuffers(file.get()))
-        invalid("Could not write the export file.");
-    if (NtSetInformationFile(file.get(), &io, rename, size, FileRenameInformation) < 0)
-        invalid("Cannot publish the export file. Choose a new file name.");
-    // Disarm create-time cleanup only after the final name belongs to this handle.
-    FILE_DISPOSITION_INFO_EX keep{FILE_DISPOSITION_FLAG_ON_CLOSE};
-    if (!SetFileInformationByHandle(file.get(), FileDispositionInfoEx, &keep, sizeof(keep)))
-        invalid("The destination filesystem could not commit the export.");
+    // Until the final name belongs to the new file, the staging file is removed on failure.
+    struct Staging {
+        int directory;
+        const std::string& name;
+        bool armed = true;
+        ~Staging() { if (armed) unlinkat(directory, name.c_str(), 0); }
+    } staging{parent.get(), temp};
+    for (size_t written = 0; written < contents.size();) {
+        const auto done = write(file.get(), contents.data() + written, contents.size() - written);
+        if (done < 0 && errno == EINTR) continue;
+        if (done <= 0) invalid("Could not write the export file.");
+        written += static_cast<size_t>(done);
+    }
+    if (fsync(file.get()) != 0) invalid("Could not write the export file.");
+    file.reset();
+    // Without `replace` an existing file is never overwritten, as on Windows.
+    // With it (the user confirmed "Replace" in the Save panel) the new file
+    // takes the name in one atomic step.
+    const int moved = replace ? renameat(parent.get(), temp.c_str(), parent.get(), leaf.c_str())
+                              : renameatx_np(parent.get(), temp.c_str(), parent.get(), leaf.c_str(), RENAME_EXCL);
+    if (moved != 0) invalid("Cannot publish the export file. Choose a new file name.");
+    staging.armed = false;
+}
+
+void exportNew(const std::filesystem::path& input, const std::string& contents, bool markdown) {
+    exportFile(input, contents, markdown, false);
 }
 
 const Node* Node::child(Ns space, std::string_view local) const {
@@ -673,14 +743,10 @@ std::string relatedPart(Package& pkg, const std::string& source, const Relations
 // labelled placeholder at the anchor instead of a partial, misleading excerpt.
 std::optional<std::string> Package::htmlText(const std::string& part) {
     const auto bytes = partBytes(part);
-    std::unique_ptr<IStream, Release<IStream>> stream(SHCreateMemStream(bytes.data(), static_cast<UINT>(bytes.size())));
-    if (!stream) invalid("Cannot allocate an embedded document stream.");
-    IXmlReader* raw = nullptr;
-    checkXml(CreateXmlReader(__uuidof(IXmlReader), reinterpret_cast<void**>(&raw), nullptr));
-    std::unique_ptr<IXmlReader, Release<IXmlReader>> reader(raw);
-    checkXml(reader->SetProperty(XmlReaderProperty_DtdProcessing, DtdProcessing_Prohibit));
-    checkXml(reader->SetProperty(XmlReaderProperty_MaxElementDepth, 64));
-    checkXml(reader->SetInput(stream.get()));
+    // An embedded document that isn't well-formed XML is not imported (upstream
+    // returned nothing on any reader failure).
+    try {
+    XmlReader reader(bytes);
     std::string out;
     bool pendingSpace = false;
     unsigned breaks = 0;
@@ -688,37 +754,35 @@ std::optional<std::string> Package::htmlText(const std::string& part) {
         if (value.size() > maxOutput - out.size()) invalid("Embedded text exceeds the output limit.");
         out.append(value);
     };
-    XmlNodeType type{};
-    HRESULT status;
-    while ((status = reader->Read(&type)) == S_OK) {
+    XmlReader::Type type;
+    while ((type = reader.read()) != XmlReader::End) {
         spend();
-        if (type == XmlNodeType_Element || type == XmlNodeType_EndElement) {
-            const auto name = lowerAscii(narrow(localName(*reader)));
-            if (type == XmlNodeType_Element) {
-                UINT attributes{};
-                checkXml(reader->GetAttributeCount(&attributes));
+        if (type == XmlReader::Element || type == XmlReader::EndElement) {
+            const auto name = lowerAscii(reader.localName());
+            if (type == XmlReader::Element) {
+                const unsigned attributes = reader.attributeCount();
                 // Attributes can change visibility, supply alt text or a target.
                 // Only namespace declarations and language are irrelevant here.
                 if (attributes) {
-                    checkXml(reader->MoveToFirstAttribute());
-                    for (UINT i = 0; i < attributes; ++i) {
+                    reader.moveToFirstAttribute();
+                    for (unsigned i = 0; i < attributes; ++i) {
                         spend();
-                        if (xmlNamespace(*reader) != Ns::NamespaceDeclaration && localName(*reader) != L"lang")
+                        if (reader.xmlNamespace() != Ns::NamespaceDeclaration && reader.localName() != "lang")
                             return {};
-                        if (i + 1 < attributes) checkXml(reader->MoveToNextAttribute());
+                        if (i + 1 < attributes) reader.moveToNextAttribute();
                     }
-                    checkXml(reader->MoveToElement());
+                    reader.moveToElement();
                 }
             }
             if (name == "br") {
-                if (type == XmlNodeType_Element) { append("\n"); pendingSpace = false; }
+                if (type == XmlReader::Element) { append("\n"); pendingSpace = false; }
             } else if (name == "p" || name == "div" ||
                        (name.size() == 2 && name[0] == 'h' && name[1] >= '1' && name[1] <= '6')) {
                 if (!out.empty()) breaks = 2;
             } else if (name != "html" && name != "body" && name != "span" &&
                        name != "b" && name != "i" && name != "strong" && name != "em" && name != "u") return {};
-        } else if (type == XmlNodeType_Text || type == XmlNodeType_CDATA || type == XmlNodeType_Whitespace) {
-            const auto text = xmlValue(*reader);
+        } else if (type == XmlReader::Text || type == XmlReader::Whitespace) {
+            const std::string text(reader.value());
             spend(1 + text.size() / 32);
             for (const char c : text) {
                 if (c == ' ' || c == '\t' || c == '\n' || c == '\r') { pendingSpace = true; continue; }
@@ -730,8 +794,12 @@ std::optional<std::string> Package::htmlText(const std::string& part) {
             }
         }
     }
-    if (FAILED(status)) return {};
     return out;
+    } catch (const std::runtime_error& error) {
+        // Limits and cancellation still stop the whole read; only XML errors are local.
+        if (std::string_view(error.what()).starts_with("Invalid or unsupported XML")) return {};
+        throw;
+    }
 }
 
 }

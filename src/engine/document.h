@@ -31,6 +31,9 @@ std::filesystem::path localPath(const std::filesystem::path& path);
 std::shared_ptr<void> guardSource(const std::filesystem::path& path);
 void checkArchiveSize(const std::shared_ptr<void>& source);
 void exportNew(const std::filesystem::path& path, const std::string& text, bool markdown);
+// macOS port: exportNew that may also replace an existing regular file, for
+// when the user confirmed "Replace" in the Save panel.
+void exportFile(const std::filesystem::path& path, const std::string& text, bool markdown, bool replace);
 std::wstring widen(std::string_view utf8);
 std::string narrow(std::wstring_view wide);
 
