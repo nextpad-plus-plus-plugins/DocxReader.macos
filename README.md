@@ -8,6 +8,9 @@ tab of clean, searchable text. Copy a paragraph, export a table to Markdown,
 or save the text as UTF-8. Microsoft Word is not needed. The plugin works
 offline and collects no data.
 
+**Requires Nextpad++ 1.1.5 or later.** Earlier versions don't tell plugins
+which tabs are opened and closed; there the plugin stays inactive and says so.
+
 This is the macOS port of [DocxReader](https://github.com/imaxxero/DocxReader)
 for Notepad++ by imaxxero (version 1.1.2). The DOCX reader in `src/engine` is
 the upstream code. Its Windows file access and XML reader (XmlLite) are

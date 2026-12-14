@@ -64,6 +64,11 @@ constexpr int kLangText = 0;                      // L_TEXT
 
 NppData g_npp;
 bool g_ready = false;
+bool g_readyFired = false;
+// Opened/closed-tab notifications and tab enumeration (NPPN_FILEOPENED,
+// NPPM_GETBUFFERIDFROMPOS, NPPM_ACTIVATEDOC, ...) arrived together in the
+// Nextpad++ release after 1.1.4. Without them the plugin stays inactive.
+bool g_hostSupported = false;
 bool g_closing = false;
 docx::Options g_options;
 std::string g_iniPath;
@@ -422,7 +427,9 @@ void scanOpenFiles() {
         else if (shell::isDocxPath(path)) convertRaw(id, path);
     }
     // Previews no tab shows any more (closed while Nextpad++ wasn't running
-    // the plugin, or left by a crash).
+    // the plugin, or left by a crash). Only with a complete list of tabs: a
+    // preview that is open must never look like a leftover.
+    if (openBuffers().size() != static_cast<size_t>(npp(NPPM_GETNBOPENFILES, 0, ALL_OPEN_FILES))) return;
     for (const auto& [file, pending] : g_pendingFiles) open.insert(file);
     g_store->purge(open);
 }
@@ -496,6 +503,14 @@ void restoreSessionPaths() {
 }
 
 // ---------------------------------------------------------------- commands
+bool requireHost() {
+    if (g_ready) return true;
+    if (g_readyFired && !g_hostSupported)
+        message(@"DocxReader needs Nextpad++ 1.1.5 or later. This version doesn't tell plugins which tabs "
+                @"are open, so it can't show Word documents as text.");
+    return false;
+}
+
 std::optional<std::string> activePreviewSource(intptr_t* id = nullptr) {
     const auto buffer = activeBuffer();
     auto it = g_previews.find(buffer);
@@ -515,7 +530,7 @@ void openDocx(const std::string& path) {
 }
 
 void cmdOpen() {
-    if (g_closing || !g_ready) return;
+    if (g_closing || !requireHost()) return;
     NSOpenPanel *panel = [NSOpenPanel openPanel];
     UTType *docx = [UTType typeWithFilenameExtension:@"docx"];
     if (docx) panel.allowedContentTypes = @[docx];
@@ -526,7 +541,7 @@ void cmdOpen() {
 }
 
 void cmdReload() {
-    if (!g_ready) return;
+    if (!requireHost()) return;
     intptr_t id = 0;
     const auto source = activePreviewSource(&id);
     if (!source) { message(@"Select a DocxReader preview to reload."); return; }
@@ -539,7 +554,7 @@ void cmdReload() {
 }
 
 void cmdExport(bool markdown) {
-    if (!g_ready) return;
+    if (!requireHost()) return;
     intptr_t id = 0;
     const auto source = activePreviewSource(&id);
     if (!source) { message(@"Select a DocxReader preview to export."); return; }
@@ -681,7 +696,11 @@ NPP_EXPORT void beNotified(struct SCNotification *n) {
     switch (code) {
         case NPPN_READY:
             loadSettings();
-            g_ready = g_store != nullptr;
+            g_readyFired = true;
+            // There is always at least one tab at this point.
+            g_hostSupported = npp(NPPM_GETNBOPENFILES, 0, PRIMARY_VIEW) > 0 &&
+                              npp(NPPM_GETBUFFERIDFROMPOS, 0, MAIN_VIEW) != 0;
+            g_ready = g_store != nullptr && g_hostSupported;
             g_closing = false;
             // Tabs restored from the session opened before the plugin loaded.
             if (g_ready) guarded([] { scanOpenFiles(); protectActive(); });
