@@ -52,17 +52,36 @@ int main() {
     check(previewName("Report.docx", 3) == "Report.docx [3]", "numbered name");
     check(previewName("a:b/c*?.docx", 1) == "a_b_c__.docx", "reserved characters replaced");
     check(previewName("  ", 1) == "Document.docx", "empty name");
+    // Length policy: the host (1.1.5+) refuses untitled names over 63 UTF-16
+    // units, so previewName must keep name+suffix within that for EVERY
+    // attempt number (a refusal latches Support::No for the session).
     std::string longName;
-    for (int i = 0; i < 60; ++i) longName += "\xC5\xBE";   // 120 bytes of "ž"
-    longName += ".docx";
-    const auto shortened = previewName(longName, 1);
-    check(shortened.size() == 96 + 3 + 5 && shortened.substr(96) == "\xE2\x80\xA6.docx", "long name shortened");
-    check(previewName(std::string(50, 'a') + "\xC5\xBE" + std::string(70, 'b'), 1).size() <= 105,
-          "short cut stays on a character boundary");
+    for (int i = 0; i < 60; ++i) longName += "\xC5\xBE";   // 120 bytes / 60 units of "ž"
+    longName += ".docx";                                    // 65 units total
+    std::string zh57;
+    for (int i = 0; i < 57; ++i) zh57 += "\xC5\xBE";
+    check(previewName(longName, 1) == zh57 + "\xE2\x80\xA6.docx", "long name cut to 63 UTF-16 units");
+    check(previewName(std::string(58, 'a') + ".docx", 1) == std::string(58, 'a') + ".docx",
+          "63-unit name passes unchanged");
+    check(previewName(std::string(59, 'a') + ".docx", 1) == std::string(57, 'a') + "\xE2\x80\xA6.docx",
+          "64-unit name cut");
+    std::string zh52;
+    for (int i = 0; i < 52; ++i) zh52 += "\xC5\xBE";
+    check(previewName(longName, 12) == zh52 + "\xE2\x80\xA6.docx [12]",
+          "retry suffix counted against the cap");
     std::string boundary(95, 'a');
-    boundary += "\xC5\xBE";   // a 2-byte character across byte 96
+    boundary += "\xC5\xBE";   // 2-byte character past the cut point
     boundary += std::string(30, 'b');
-    check(previewName(boundary, 1).substr(0, 96) == std::string(95, 'a') + "\xE2", "no half character");
+    check(previewName(boundary, 1) == std::string(57, 'a') + "\xE2\x80\xA6.docx", "cut before the multibyte char");
+    check(previewName(std::string(56, 'a') + "\xC5\xBE" + std::string(30, 'b'), 1) ==
+              std::string(56, 'a') + "\xC5\xBE" + "\xE2\x80\xA6.docx",
+          "whole character kept when it fits exactly");
+    std::string clefs;                                       // U+1D11E = 2 UTF-16 units each
+    for (int i = 0; i < 35; ++i) clefs += "\xF0\x9D\x84\x9E";
+    std::string clefs28;
+    for (int i = 0; i < 28; ++i) clefs28 += "\xF0\x9D\x84\x9E";
+    check(previewName(clefs + ".docx", 1) == clefs28 + "\xE2\x80\xA6.docx",
+          "surrogate pairs count as two units");
 
     // ---- preview store
     char temp[] = "/tmp/docx-shell-XXXXXX";

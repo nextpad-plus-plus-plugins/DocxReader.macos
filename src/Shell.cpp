@@ -1,4 +1,5 @@
 #include "Shell.h"
+#include <algorithm>
 #include <cctype>
 #include <cerrno>
 #include <cstdio>
@@ -162,6 +163,33 @@ std::string parentDirectory(const std::string& path) {
     return slash == 0 ? "/" : path.substr(0, slash);
 }
 
+// UTF-16 code units of a UTF-8 string (codepoints above U+FFFF count as a
+// surrogate pair = 2 units); and a truncation that cuts at a character
+// boundary so at most maxUnits remain.
+static size_t utf16Units(const std::string& s) {
+    size_t units = 0;
+    for (size_t i = 0; i < s.size();) {
+        const unsigned char c = s[i];
+        const size_t len = c < 0x80 ? 1 : (c & 0xE0) == 0xC0 ? 2 : (c & 0xF0) == 0xE0 ? 3 : 4;
+        units += len == 4 ? 2 : 1;
+        i += len;
+    }
+    return units;
+}
+
+static std::string truncateToUtf16Units(const std::string& s, size_t maxUnits) {
+    size_t units = 0, i = 0;
+    while (i < s.size()) {
+        const unsigned char c = s[i];
+        const size_t len = c < 0x80 ? 1 : (c & 0xE0) == 0xC0 ? 2 : (c & 0xF0) == 0xE0 ? 3 : 4;
+        const size_t u = len == 4 ? 2 : 1;
+        if (units + u > maxUnits) break;
+        units += u;
+        i += len;
+    }
+    return s.substr(0, std::min(i, s.size()));
+}
+
 std::string previewName(const std::string& base, unsigned number) {
     std::string name;
     for (const unsigned char c : base)
@@ -169,13 +197,15 @@ std::string previewName(const std::string& base, unsigned number) {
                     ? '_' : static_cast<char>(c);
     name = trim(name);
     if (name.empty() || name == "." || name == "..") name = "Document.docx";
-    if (name.size() > 110) {
-        size_t cut = 96;
-        while (cut > 0 && (static_cast<unsigned char>(name[cut]) & 0xC0) == 0x80) --cut;   // whole characters
-        name = name.substr(0, cut) + "\xE2\x80\xA6.docx";
-    }
-    if (number > 1) name += " [" + std::to_string(number) + "]";
-    return name;
+    // The host (1.1.5+) refuses untitled names longer than 63 UTF-16 units,
+    // and createUntitled latches Support::No for the whole session on a
+    // refusal — so the name plus this attempt's " [n]" suffix must ALWAYS
+    // fit. Cut whole characters and keep an ellipsis + extension tail.
+    const std::string suffix = number > 1 ? " [" + std::to_string(number) + "]" : std::string();
+    const size_t cap = 63 - suffix.size();   // suffix is ASCII: bytes == units
+    if (utf16Units(name) > cap)
+        name = truncateToUtf16Units(name, cap - 6) + "\xE2\x80\xA6.docx";   // "…" = 1 unit + ".docx" = 5
+    return name + suffix;
 }
 
 // ---------------------------------------------------------------- previews
